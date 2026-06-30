@@ -1,0 +1,495 @@
+---
+title: "3. TLX3 LIC subtype exploration - Immature vs Cortical"
+author: "Guillaume P. Andrieu"
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE, message = FALSE, warning = FALSE)
+```
+
+```{r libraries}
+needs("Seurat", "patchwork", "tidyverse", "RColorBrewer", "ArtBrewer",
+      "ggrepel", "ggpubr", "gt", "ggh4x", "clusterProfiler", "org.Hs.eg.db", "enrichplot")
+
+library(conflicted)
+conflict_prefer("select", "dplyr")
+conflict_prefer("filter", "dplyr")
+conflict_prefer("rename", "dplyr")
+conflict_prefer("setdiff", "base")
+```
+
+# Load LIC object from script 2 (already has all signatures computed)
+
+```{r}
+#norm.dataset.combined.sct_LSC <- readRDS(file.choose())
+# expects: oncoT, Quiescent.Up1, Prolif.Score, MYC.Signature1, NOTCH1.Signature1,
+#          Ribo.Struct1, Ribo.Biogen1, mTORC11, UPR1, OXPHOS1, cDNA
+
+run <- "LIC TLX3"
+dir <- paste0(run, "/plots/Post-SingleR/Composite signature/TLX3 subtype")
+dir.create(dir, recursive = TRUE)
+dir.create(paste0(dir, "/signatures"))
+dir.create(paste0(dir, "/DEG"))
+```
+
+# Subset on TLX3 LIC and add Subtype annotation
+
+```{r}
+# 1. Subset to TLX3 only
+norm.dataset.combined.sct_TLX3_all <- subset(norm.dataset.combined.sct, oncoT == "TLX3")
+
+# 2. Load new metadata with Subtype
+metadata_subtype <- read.csv2(file = "/Users/guillaume/Desktop/Lab/Dev/R/Git/scProcessR-scipio/data/metadata_260622.csv", header = T, row.names = 1)
+
+lookup_subtype <- metadata_subtype %>%
+  distinct(cDNA, .keep_all = TRUE) %>%
+  select(cDNA, Subtype)
+
+norm.dataset.combined.sct_TLX3_all$Subtype <-
+  lookup_subtype$Subtype[match(norm.dataset.combined.sct_TLX3_all$cDNA, lookup_subtype$cDNA)]
+
+# 3. Recode to harmonized labels
+norm.dataset.combined.sct_TLX3_all$Subtype <- recode(
+  norm.dataset.combined.sct_TLX3_all$Subtype,
+  "Immature_TLX3" = "Immature_TLX3",
+  "Cortical_HD"   = "Cortical_TLX3"
+)
+
+subtype_levels <- c("Immature_TLX3", "Cortical_TLX3")
+norm.dataset.combined.sct_TLX3_all$Subtype <- factor(
+  norm.dataset.combined.sct_TLX3_all$Subtype, levels = subtype_levels
+)
+
+subtype_colors <- c(
+  "Immature_TLX3" = "#7FB3D5",   # cool blue — immature/stem-like
+  "Cortical_TLX3" = "#E67E22"    # warm orange — cortical/differentiated
+)
+
+# sanity check
+table(norm.dataset.combined.sct_TLX3_all$Subtype, useNA = "ifany")
+```
+
+```{r}
+# patient/cell counts table
+subtype_table <- norm.dataset.combined.sct_TLX3_all@meta.data %>%
+  dplyr::select(Subtype, orig.ident) %>%
+  filter(!is.na(Subtype)) %>%
+  group_by(Subtype) %>%
+  summarise(n.cells = n(), n.patients = n_distinct(orig.ident), .groups = "drop") %>%
+  mutate(pct.cells = round(100 * n.cells / sum(n.cells), 1))
+
+subtype_table %>%
+  gt() %>%
+  cols_label(Subtype = "Subtype", n.cells = "# Cells",
+            n.patients = "# Patients", pct.cells = "% Cells") %>%
+  tab_header(title = "TLX3 LIC — cell/patient counts per Subtype") %>%
+  tab_options(table.font.size = 12)
+
+tlx3_subtypes <- DimPlot(norm.dataset.combined.sct_TLX3_all,
+reduction = "umap.integrated",
+group.by = "Subtype",
+cols = subtype_colors)
+
+ggsave(tlx3_subtypes, filename = paste0(dir, "/UMAP.pdf"), width = 6, height = 4)
+```
+
+# LIC frequency per Subtype (using already-computed Composite.LSC.Zscore)
+
+
+```{r threshold impact}
+dir.create(paste0(dir, "/thresholding"))
+
+# Distribution of Ebinger.LRC score
+ dPlot <- as.data.frame(norm.dataset.combined.sct_TLX3_all$Composite.LSC.Zscore) %>%
+   ggplot(aes(x = norm.dataset.combined.sct_TLX3_all$Composite.LSC.Zscore, group = norm.dataset.combined.sct_TLX3_all$oncoT, fill = norm.dataset.combined.sct_TLX3_all$oncoT)) +
+   geom_histogram(alpha = 0.6) +
+   labs(title = "Distribution of Composite LSC Z-Score",
+        x = "Z-score",
+        y = "Density") +
+   #facet_wrap(~norm.dataset.combined.sct$condition) +
+   scale_x_continuous(breaks=seq(round(min(norm.dataset.combined.sct_TLX3_all$Composite.LSC.Zscore-1), digits = 0),
+                                 round(max(norm.dataset.combined.sct_TLX3_all$Composite.LSC.Zscore)+1, digits = 0), 1)) +
+   scale_fill_manual(values =onco_colors) +
+   theme_bw()
+ 
+ ggsave(dPlot, filename = paste0(dir, "/thresholding/Distribution of Composite LSC Z-Score.pdf"), width = 10, height = 5)
+
+
+thresholding <- seq(0.5, 3.5, by = 0.25)
+
+# Total cells per oncotype (denominator — computed once outside loop)
+total_per_subtype <- table(factor(norm.dataset.combined.sct_TLX3_all$Subtype, levels = subtype_levels))
+
+res <- map_dfr(thresholding, function(th) {
+  
+  cells_above <- norm.dataset.combined.sct_TLX3_all$Subtype[
+    norm.dataset.combined.sct_TLX3_all$Composite.LSC.Zscore >= th
+  ]
+  tbl <- table(factor(cells_above, levels = subtype_levels))
+  
+  # Percent LIC per oncotype at this threshold
+  pct <- 100 * tbl / total_per_subtype
+  
+  c(th = th, as.list(pct))
+})
+
+# --- thPlot: % LIC per oncotype across thresholds ---
+thPlot <- res %>%
+  pivot_longer(-th, names_to = "subtype", values_to = "Percent.LIC") %>%
+  mutate(subtype = factor(subtype, levels = subtype_levels)) %>%
+  ggplot(aes(x = th, y = Percent.LIC, color = subtype)) +
+  geom_point() +
+  geom_smooth(se = FALSE) +
+  labs(title = "Percentage of LIC by TLX3 subtype (Composite LIC score)",
+       y     = "% LIC",
+       x     = "Signature Threshold",
+       color = "Subtype") +
+  scale_color_manual(values = subtype_colors) +   # reuse your existing named palette
+  theme_bw()
+
+ggsave(thPlot,
+       filename = paste0(dir, "/signatures/Frequency of LIC per Subtype - Threshold impact.pdf"),
+       device   = cairo_pdf, width = 6, height = 4)
+```
+
+
+```{r}
+th <- 0.50   # same threshold used in script 2
+
+total_per_subtype <- table(norm.dataset.combined.sct_TLX3_all$Subtype)
+
+lic_per_subtype <- table(
+  norm.dataset.combined.sct_TLX3_all$Subtype[
+    norm.dataset.combined.sct_TLX3_all$Composite.LSC.Zscore >= th
+  ]
+)
+
+tableLIC_subtype <- data.frame(
+  Subtype     = subtype_levels,
+  n.LIC       = as.numeric(lic_per_subtype[subtype_levels]),
+  n.cells     = as.numeric(total_per_subtype[subtype_levels]),
+  Percent.LIC = 100 * as.numeric(lic_per_subtype[subtype_levels]) /
+                       as.numeric(total_per_subtype[subtype_levels])
+) %>% mutate(Subtype = factor(Subtype, levels = subtype_levels))
+
+write.csv(tableLIC_subtype,
+          file = paste0(dir, "/LIC counting per Subtype -th=", th, ".csv"),
+          row.names = FALSE)
+
+freqLIC_subtype <- tableLIC_subtype %>%
+  ggplot(aes(x = Subtype, y = Percent.LIC, fill = Subtype)) +
+  geom_bar(stat = "identity") +
+  labs(title = paste0("% LIC — Immature vs Cortical TLX3 (Composite LIC score ≥ ", th, ")"),
+       y     = "% LIC",
+       x     = NULL) +
+  scale_fill_manual(values = subtype_colors) +
+  theme_bw() +
+  theme(legend.position = "none", panel.grid = element_blank())
+
+ggsave(freqLIC_subtype,
+       filename = paste0(dir, "/signatures/Frequency of LIC per Subtype -th=", th, ".pdf"),
+       device   = cairo_pdf, width = 3, height = 4)
+```
+
+
+# Reuse existing signatures
+
+```{r}
+norm.dataset.combined.sct_TLX3 <- subset(norm.dataset.combined.sct_TLX3_all, Composite.LSC.Zscore >= th)
+
+# ── config: one row per signature ────────────────────────────────────────────
+signature_config <- tribble(
+  ~name,            ~genes,
+  "Quiescent.Up",   myGeneSignatures$GRAHAM_NORMAL_QUIESCENT_VS_NORMAL_DIVIDING_UP,
+  "Quiescent.Down", myGeneSignatures$GRAHAM_NORMAL_QUIESCENT_VS_NORMAL_DIVIDING_DN,
+  "Cell.Cycle",     myGeneSignatures$WHITFIELD_CELL_CYCLE_LITERATURE,
+  "MYC.Signature",  myGeneSignatures$HALLMARK_MYC_TARGETS,
+  "NOTCH1.Signature", myGeneSignatures$HALLMARK_NOTCH_SIGNALING,
+  "HSC",            myGeneSignatures$EPPERT_HSC_R,
+  "LSC",              myGeneSignatures$EPPERT_LSC_R,
+
+  # ribosome / translation module
+  "Ribo.Biogen",      myGeneSignatures$HALLMARK_MYC_TARGETS_V2,
+  "mTORC1",           myGeneSignatures$HALLMARK_MTORC1_SIGNALING,
+  "UPR",              myGeneSignatures$HALLMARK_UNFOLDED_PROTEIN_RESPONSE,
+  "OXPHOS",           myGeneSignatures$HALLMARK_OXIDATIVE_PHOSPHORYLATION,
+  "Ribo.Struct",      c(
+    "RPL3","RPL4","RPL5","RPL6","RPL7","RPL8","RPL9","RPL10","RPL11","RPL12",
+    "RPL13","RPL14","RPL15","RPL17","RPL18","RPL19","RPL21","RPL22","RPL23",
+    "RPL24","RPL26","RPL27","RPL28","RPL29","RPL30","RPL31","RPL32","RPL34",
+    "RPL35","RPL36","RPL37","RPL38","RPL39","RPL40","RPL41",
+    "RPS2","RPS3","RPS4X","RPS5","RPS6","RPS7","RPS8","RPS9","RPS10",
+    "RPS11","RPS12","RPS13","RPS14","RPS15","RPS16","RPS17","RPS18","RPS19",
+    "RPS20","RPS21","RPS23","RPS24","RPS25","RPS26","RPS27","RPS28","RPS29"
+  )
+)
+
+# ── helper: AddModuleScore + Z-score in one step ─────────────────────────────
+add_zscored_signature <- function(obj, genes, name, nbin = 15) {
+  
+  genes <- list(setdiff(genes, ""))
+  
+  obj <- AddModuleScore(object   = obj,
+                        features = genes,
+                        name     = name,
+                        search   = FALSE,
+                        nbin     = nbin)
+  
+  col <- paste0(name, "1")
+  obj@meta.data[[col]] <- scale(obj@meta.data[[col]])[, 1]
+  
+  obj
+}
+
+# ── apply to root object on every signature ──────────────────────────────────
+nbin <- 15
+
+for (i in seq_len(nrow(signature_config))) {
+  norm.dataset.combined.sct_TLX3 <- add_zscored_signature(
+    obj   = norm.dataset.combined.sct_TLX3,
+    genes = signature_config$genes[[i]],
+    name  = signature_config$name[i],
+    nbin  = nbin
+  )
+}
+```
+
+```{r}
+# ── Seurat Cell Cycle Calling (separate, since it's a different function) ───
+s.genes   <- cc.genes$s.genes
+g2m.genes <- cc.genes$g2m.genes
+
+norm.dataset.combined.sct_TLX3 <- CellCycleScoring(
+  norm.dataset.combined.sct_TLX3,
+  s.features   = s.genes,
+  g2m.features = g2m.genes,
+  set.ident    = FALSE,
+  nbin         = nbin
+)
+
+norm.dataset.combined.sct_TLX3$S.Score   <- scale(norm.dataset.combined.sct_TLX3$S.Score)[, 1]
+norm.dataset.combined.sct_TLX3$G2M.Score <- scale(norm.dataset.combined.sct_TLX3$G2M.Score)[, 1]
+
+# combined proliferation score
+norm.dataset.combined.sct_TLX3$Prolif.Score <- (
+  norm.dataset.combined.sct_TLX3$S.Score + norm.dataset.combined.sct_TLX3$G2M.Score
+) / 2
+```
+
+```{r} 
+sig_cols <- c("Quiescent.Up1", "Prolif.Score", "MYC.Signature1", "NOTCH1.Signature1",
+              "Ribo.Struct1", "Ribo.Biogen1", "mTORC11", "UPR1", "OXPHOS1")
+
+vln_with_stats_subtype <- function(feature, title) {
+  
+  df <- local({
+    f <- feature
+    norm.dataset.combined.sct_TLX3@meta.data %>%
+      dplyr::select(Subtype, score = all_of(f)) %>%
+      filter(!is.na(Subtype))
+  })
+  
+  ggplot(df, aes(x = Subtype, y = score, fill = Subtype)) +
+    geom_violin(scale = "width", trim = TRUE) +
+    geom_boxplot(width = 0.1, fill = "white", outlier.size = 0.3, outlier.alpha = 0.3) +
+    stat_compare_means(
+      comparisons = list(c("Immature_TLX3", "Cortical_TLX3")),
+      method      = "wilcox.test",
+      label       = "p.signif",
+      tip.length  = 0.01,
+      size        = 3.5
+    ) +
+    scale_fill_manual(values = subtype_colors) +
+    scale_y_continuous(expand = expansion(mult = c(0.05, 0.15))) +
+    labs(title = title, x = NULL, y = "Z-score") +
+    theme_bw() +
+    theme(axis.text.x    = element_text(angle = 45, hjust = 1),
+          legend.position = "none",
+          panel.grid      = element_blank())
+}
+
+vln_plots_subtype <- list(
+  vln_with_stats_subtype("Quiescent.Up1",     "Quiescence score"),
+  vln_with_stats_subtype("Prolif.Score",      "Proliferation score"),
+  vln_with_stats_subtype("MYC.Signature1",    "MYC score"),
+  vln_with_stats_subtype("NOTCH1.Signature1", "NOTCH1 score"),
+  vln_with_stats_subtype("Ribo.Struct1",      "Ribosomal proteins"),
+  vln_with_stats_subtype("Ribo.Biogen1",      "MYC targets V2 (ribo)"),
+  vln_with_stats_subtype("mTORC11",           "mTORC1 signaling"),
+  vln_with_stats_subtype("OXPHOS1",           "Oxidative phosphorylation")
+)
+
+vln_panel_subtype <- wrap_plots(vln_plots_subtype, ncol = 4) +
+  plot_annotation(
+    title    = "Signature scores — Immature vs Cortical TLX3 LIC",
+    subtitle = "Wilcoxon test | ns p>0.05 | * p<0.05 | ** p<0.01 | *** p<0.001",
+    caption  = paste0("n = ", ncol(norm.dataset.combined.sct_TLX3), " TLX3 LIC cells"),
+    theme = theme(
+      plot.title    = element_text(size = 14, face = "bold"),
+      plot.subtitle = element_text(size = 10, color = "grey40"),
+      plot.caption  = element_text(size = 9,  color = "grey50", hjust = 0)
+    )
+  )
+
+ggsave(vln_panel_subtype,
+       filename = paste0(dir, "/signatures/Signatures Immature vs Cortical TLX3 LIC.pdf"),
+       device   = cairo_pdf,
+       width    = 14, height = 8)
+```
+
+```{r}
+
+# pseudobulk per patient — average signature score per patient, then compare
+df_patient <- norm.dataset.combined.sct_TLX3@meta.data %>%
+  group_by(orig.ident, Subtype) %>%
+  summarise(
+    mean_MYC    = mean(MYC.Signature1, na.rm = TRUE),
+    mean_Prolif = mean(Prolif.Score, na.rm = TRUE),
+    mean_Ribo   = mean(Ribo.Struct1, na.rm = TRUE),
+    n_cells     = n(),
+    .groups = "drop"
+  )
+
+print(df_patient)
+
+# with only 4 vs 2 patients, a formal test (e.g. t-test) is underpowered,
+# but visualizing per-patient means tells you if the effect is consistent
+# across patients or driven by one
+ggplot(df_patient, aes(x = Subtype, y = mean_MYC, color = orig.ident)) +
+  geom_point(size = 3) +
+  geom_line(aes(group = orig.ident), color = "grey70") +
+  theme_bw()
+```
+
+```{r}
+# LIC.state already exists from script 2 — just group by Subtype instead of oncoT
+norm.dataset.combined.sct_TLX3$LIC.state <- case_when(
+  norm.dataset.combined.sct_TLX3$Prolif.Score  >  0.5 & 
+  norm.dataset.combined.sct_TLX3$Quiescent.Up1   <= 0.5 ~ "Proliferative",
+  
+  norm.dataset.combined.sct_TLX3$Quiescent.Up1   >  0.5 & 
+  norm.dataset.combined.sct_TLX3$Prolif.Score  <= 0.5 ~ "Quiescent",
+  
+  TRUE ~ "Intermediate"
+)
+
+df_state_subtype <- norm.dataset.combined.sct_TLX3@meta.data %>%
+  dplyr::select(Subtype, LIC.state) %>%
+  filter(!is.na(Subtype)) %>%
+  count(Subtype, LIC.state) %>%
+  group_by(Subtype) %>%
+  mutate(Percent = 100 * n / sum(n)) %>%
+  ungroup()
+
+statePlot_subtype <- df_state_subtype %>%
+  ggplot(aes(x = Subtype, y = Percent, fill = LIC.state)) +
+  geom_bar(stat = "identity", position = "stack") +
+  scale_fill_manual(values = c(
+    "Proliferative" = "#C0392B",
+    "Intermediate"  = "#aedead",
+    "Quiescent"     = "#2E86C1"
+  )) +
+  labs(title   = "LIC state — Immature vs Cortical TLX3",
+       y       = "% LIC",
+       x       = NULL,
+       fill    = "LIC state",
+       caption = "P/I/Q definition: \nP = Proliferation > 0.5 and Quiescence < 0.5 \nQ = Proliferation < 0.5 and Quiescence > 0.5 \nI = Else") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, colour = subtype_colors[levels(df_state_subtype$Subtype)]),
+        panel.grid  = element_blank())
+
+ggsave(statePlot_subtype,
+       filename = paste0(dir, "/signatures/LIC state per Subtype.pdf"),
+       device   = cairo_pdf,
+       width    = 5, height = 6)
+```
+
+# Differential expression: Immature vs Cortical TLX3 LIC
+
+```{r}
+plot_volcano <- function(df, title) {
+  
+  df <- df %>%
+    mutate(
+      avg_expr = (pct.1 + pct.2) / 2,
+      label    = case_when(
+        p_val_adj < 0.05 & avg_log2FC >  1 ~ "Up",
+        p_val_adj < 0.05 & avg_log2FC < -1 ~ "Down",
+        TRUE                                ~ "ns"
+      )
+    )
+  
+  df %>%
+    ggplot(aes(x = avg_log2FC, y = -log10(p_val_adj), color = avg_expr)) +
+    scale_color_gradientn(colours = brewer.pal(7, "Blues")) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey70") +
+    geom_vline(xintercept = c(-1, 1),     linetype = "dashed", color = "grey70") +
+    geom_point(size = 1.5, alpha = 0.7) +
+    geom_text_repel(
+      data     = filter(df, p_val_adj < 0.05, abs(avg_log2FC) > 1),
+      aes(label = gene),
+      size     = 3.5,
+      color    = "black",
+      fontface = "italic",
+      max.overlaps    = 20,
+      box.padding     = 0.35,
+      point.padding   = 0.35,
+      min.segment.length = 0.2
+    ) +
+    #xlim(c(-3, 3)) +
+    labs(title  = title,
+         x      = "log2 fold change",
+         y      = "-log10(padj)",
+         color  = "Avg\nexpr") +
+    theme_bw() +
+    theme(axis.text  = element_text(size = 11, color = "black"),
+          panel.grid = element_blank())
+}
+```
+
+
+```{r}
+DefaultAssay(norm.dataset.combined.sct_TLX3) <- "RNA"
+
+if (!"data" %in% Layers(norm.dataset.combined.sct_TLX3[["RNA"]])) {
+  norm.dataset.combined.sct_TLX3 <- NormalizeData(norm.dataset.combined.sct_TLX3)
+}
+
+Idents(norm.dataset.combined.sct_TLX3) <- "Subtype"
+
+markers.subtype <- FindMarkers(norm.dataset.combined.sct_TLX3,
+                                assay           = "RNA",
+                                ident.1         = "Immature_TLX3",
+                                ident.2         = "Cortical_TLX3",
+                                test.use        = "wilcox",
+                                min.pct         = 0.25,
+                                logfc.threshold = 0.25,
+                                verbose         = TRUE)
+
+markers.subtype$gene <- rownames(markers.subtype)
+
+write.csv(markers.subtype,
+          file = paste0(dir, "/DEG/Immature vs Cortical TLX3 LIC markers.csv"),
+          row.names = FALSE)
+
+v_subtype <- plot_volcano(markers.subtype, title = "Immature vs Cortical TLX3 LIC")
+
+ggsave(v_subtype,
+       filename = paste0(dir, "/DEG/Volcano Immature vs Cortical TLX3 LIC.pdf"),
+       device = cairo_pdf, width = 8, height = 7)
+```
+
+# ORA / GSEA
+
+```{r}
+# reuse to_entrez, run_ORA, run_GSEA helpers from script 2
+# (re-source or copy-paste them here)
+
+ora_subtype  <- run_ORA(markers.subtype,  label = "Immature_vs_Cortical_TLX3_LIC")
+gsea_subtype <- run_GSEA(markers.subtype, label = "Immature_vs_Cortical_TLX3_LIC")
+```
+
+```{r save}
+saveRDS(norm.dataset.combined.sct_TLX3, file = "LIC TLX3/rds/norm.dataset.combined.sct_TLX3.rds")
+```

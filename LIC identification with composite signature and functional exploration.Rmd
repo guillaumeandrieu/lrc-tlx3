@@ -1,0 +1,1305 @@
+---
+title: "LIC identification with composite signature and functional exploration"
+author: "Guillaume P. Andrieu"
+date: "2/11/2022"
+---
+
+**Version 1.8.0** *Updated on:* 2026/06/29
+
+**R version**: `r R.version.string` **Bioconductor version**: `r BiocManager::version()` **Packages**: - Seurat: `r packageVersion("Seurat")`
+
+------------------------------------------------------------------------
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE, message = FALSE, warning= FALSE)
+options(future.globals.maxSize = 4000 * 1024^2)
+```
+
+```{r libraries}
+if(!require(needs))
+  {install.packages("needs")}
+library(needs)
+
+needs("Seurat", "patchwork", "tidyverse", "RColorBrewer", "ArtBrewer", "ggrepel", "ComplexHeatmap", "ggpubr", "gt")
+
+library(conflicted)
+conflict_prefer("select", "dplyr")
+conflict_prefer("filter", "dplyr")
+conflict_prefer("rename", "dplyr")
+conflict_prefer("setdiff", "base")
+ ```
+
+# Data Loading
+
+```{r load post-SingleR normalized SCT-combined integrated dataset}
+norm.dataset.combined.sct <- readRDS(file.choose())
+
+run <- "LIC TLX3"
+dir <- paste0(run, "/plots/Post-SingleR/Composite signature")
+dir.create(dir, recursive = T)
+dir.create(paste0(dir, "/signatures"))
+dir.create(paste0(dir, "/results"))
+```
+
+# Subset on Tumor cells
+
+```{r subset on tumor cells}
+norm.dataset.combined.sct <- subset(norm.dataset.combined.sct, celltype_manual %in% c("T-ALL blast"))
+
+# Adding missing oncoT annotation
+metadata_oncoT <- read.csv2(file = "/Users/guillaume/Desktop/Lab/Dev/R/Git/scProcessR-scipio/data/metadata_260622.csv", header = T, row.names = 1)
+metadata_oncoT <- metadata_oncoT |>
+      select(c(cDNA, Driver))
+
+lookup <- metadata_oncoT %>% 
+  distinct(cDNA, .keep_all = TRUE) %>%
+  select(cDNA, Driver)
+
+norm.dataset.combined.sct$oncoT <- 
+  lookup$Driver[match(norm.dataset.combined.sct$cDNA, lookup$cDNA)]
+
+
+# Recode "" and "Negative" to "None of the above"
+norm.dataset.combined.sct$oncoT <- ifelse(
+  norm.dataset.combined.sct$oncoT %in% c("", "Negative"),
+  "None of the above",
+  norm.dataset.combined.sct$oncoT
+)
+
+# Set factor with "None of the above" last
+onco_levels <- c("DNMT3A", "HOXA9_cis", "HOXB13", "MLLT10r", "NUP214", "TLX1", "TLX3", "TAL_like", "None of the above")
+
+norm.dataset.combined.sct$oncoT <- factor(norm.dataset.combined.sct$oncoT, levels = onco_levels)
+      
+# Build colour palette — grey for last level, art.brewer for the rest
+onco_colors <- c(
+  # --- DNMT3A / HOXA9_cis / HOXB13 / MLLT10r / NUP214 --- warm orange-purple family
+  "DNMT3A"    = "#E8A838",   # warm amber
+  "HOXA9_cis" = "#D46A2E",   # burnt orange
+  "HOXB13"    = "#B84DB0",   # magenta-purple
+  "MLLT10r"   = "#8B3A8F",   # deep purple
+  "NUP214"    = "#5C2D7A",   # dark violet
+
+
+# --- TLX family --- greens
+  "TLX1"      = "#A8D5A2",   # pale green
+  "TLX3"      = "#2E7D32",   # intense green
+
+  # --- TAL_like --- reddish
+  "TAL_like"  = "#C0392B",   # strong red
+
+  # --- None of the above --- neutral
+  "None of the above" = "grey70"
+)
+
+```
+
+```{r}
+# count unique patients per oncoT
+patient_table <- norm.dataset.combined.sct@meta.data %>%
+  dplyr::select(oncoT, orig.ident) %>%
+  filter(!is.na(oncoT)) %>%
+  mutate(oncoT = factor(oncoT, levels = onco_levels)) %>%
+  group_by(oncoT) %>%
+  summarise(
+    n.cells    = n(),
+    n.patients = n_distinct(orig.ident),
+    .groups    = "drop"
+  ) %>%
+  mutate(pct.cells = round(100 * n.cells / sum(n.cells), 1))
+
+# gt table
+tbl <- patient_table %>%
+  gt() %>%
+  cols_label(
+    oncoT      = "Oncotype",
+    n.cells    = "# Cells",
+    n.patients = "# Patients",
+    pct.cells  = "% Cells"
+  ) %>%
+  tab_header(
+    title    = "Cell and patient counts per Oncotype",
+    subtitle = paste0("Total: ", sum(patient_table$n.cells), " cells | ",
+                      n_distinct(norm.dataset.combined.sct@meta.data$orig.ident), " patients")
+  ) %>%
+  tab_style(
+    style     = cell_text(weight = "bold"),
+    locations = cells_column_labels()
+  ) %>%
+  tab_options(table.font.size = 12)
+
+tbl
+```
+
+
+# Some UMAP
+```{r}
+umap1 <- DimPlot(norm.dataset.combined.sct,
+                    group.by = "harmony_clusters",
+                    reduction = "umap.integrated")&
+  labs(title = "UMAP of T-ALL samples - SCIPIO")&
+  scale_colour_manual(values = art.brewer("Unicorn", nlevels(as.factor(norm.dataset.combined.sct$harmony_clusters))))&
+  theme_linedraw()&
+  theme(panel.grid = element_blank())
+
+ggsave(plot = umap1, filename = paste0(dir, "/UMAP-post-SingleR filtering.pdf"), width = 6, height = 5)
+
+
+umap2 <-DimPlot(norm.dataset.combined.sct, 
+                 reduction = "umap.integrated",
+                 group.by = "oncoT",
+                 pt.size = 0.5)+ 
+     labs(title = "By Oncotype")+
+  scale_colour_manual(values = onco_colors)+
+  theme_linedraw()+
+  theme(axis.text = element_text(size = 10),
+        legend.text = element_text(size = 10), 
+        panel.grid = element_blank(),
+        legend.position = "right") & 
+  guides(color = guide_legend(ncol = 1, byrow = TRUE, override.aes = list(size = 3)))
+
+
+plots.integrated <- ggarrange(umap1, umap2,
+                              ncol = 2, nrow = 1, labels = c("A", "B"))
+
+ggsave(plots.integrated, filename =paste0(run, "/plots/SCTransformed UMAP and clustering post Harmony integration on blasts.pdf"), 
+       height = 5, width = 13)
+```
+
+```{r save run report}
+report <- table(norm.dataset.combined.sct$orig.ident, norm.dataset.combined.sct$oncoT)
+write.csv(report, file = paste0(dir, "/results/Post-SingleR number of cells per sample.csv"))
+
+df <- as.data.frame(report)
+
+freqPlot_OncoT <- df %>%
+  ggplot(aes(x = "", y = Freq/sum(Freq), fill = Var2)) +
+  geom_bar(stat = "identity") +
+  coord_polar("y", start = 0) +
+  labs(fill = "Oncotype", title = "Oncotype contribution") +
+  scale_fill_manual(values = onco_colors) +
+  theme_void()
+
+nf.freqPlot <- df %>%
+  ggplot(aes(x = Var2, y = Freq, fill = Var2))+
+  geom_bar(stat = "identity")+
+  labs(fill = "Oncotype", 
+       x = "Oncotype",
+       y = "Number of cells",
+       title = "Cells per oncotype")+
+  scale_fill_manual(values = onco_colors)+
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45,
+                                  size = 8,
+                                  hjust = 1))
+
+ggsave(freqPlot_OncoT, filename =  paste0(dir, "/Oncotype contribution to dataset.pdf"), height = 4, width = 4)
+ggsave(nf.freqPlot, filename =  paste0(dir, "/Cells per oncotype.pdf"), height = 4, width = 5)
+```
+
+# LSC Isolation
+
+```{r composite lsc score}
+myGeneSignatures <- read.csv2(file= "data/LIC and cell cycle genesets.csv", header = TRUE)
+
+#Working with SCT data
+DefaultAssay(norm.dataset.combined.sct) <- "RNA"
+
+#Select Composite Signature
+geneSignature <- c(myGeneSignatures$Ebinger_LRC, myGeneSignatures$EPPERT_HSC_R, myGeneSignatures$EPPERT_LSC_R)
+geneSignature <- list(geneSignature)
+geneSignature <- lapply(geneSignature, setdiff, "")
+
+# Compute Composite.LSC score  
+norm.dataset.combined.sct <- AddModuleScore(object = norm.dataset.combined.sct, 
+                                            features = geneSignature, 
+                                            name = "Composite.LSC",
+                                            search = TRUE)
+
+norm.dataset.combined.sct$Composite.LSC.Zscore <- (norm.dataset.combined.sct$Composite.LSC1 - mean(norm.dataset.combined.sct$Composite.LSC1)) / sd(norm.dataset.combined.sct$Composite.LSC1)
+
+ftPlot <- FeaturePlot(object = norm.dataset.combined.sct, 
+                      features = "Composite.LSC1", 
+                      pt.size = 0.1,
+                      min.cutoff = "q10",
+                      max.cutoff = "q90") +
+                  labs(title = "Composite LIC signature") +
+  scale_colour_gradientn(colours = brewer.pal(name = "Reds", n = 9)) & theme_linedraw()+
+  theme(panel.grid = element_blank())
+
+ftPlotZ <- FeaturePlot(object = norm.dataset.combined.sct, 
+            features = "Composite.LSC.Zscore", 
+            pt.size = 0.1,
+            ) + 
+            labs(title = "Composite LIC score") +
+  scale_colour_gradient2(midpoint = 0, low = "#053061", mid = "#FFFFFF", high = "#B2182B") + 
+  theme_linedraw() +
+  theme(panel.grid = element_blank())
+  
+vlnPlot <- VlnPlot(object = norm.dataset.combined.sct, 
+            features = "Composite.LSC.Zscore", 
+            pt.size = 0,
+            group.by = "oncoT")+
+            labs(title = "Composite LIC score") +
+  scale_fill_manual(values = onco_colors)  +
+theme_linedraw()+
+  theme(panel.grid = element_blank(), 
+        axis.text.x = element_text(angle = 45,
+                                  size = 8, color = onco_colors,
+                                  hjust = 1))
+
+ggsave(plot = ftPlot, filename = paste0(dir, "/signatures/Composite LSC Score.pdf"), width = 4, height = 4)
+ggsave(plot = ftPlotZ, filename = paste0(dir, "/signatures/Composite LSC Z-Score.pdf"), width = 4, height = 4)
+ggsave(plot = vlnPlot, filename = paste0(dir, "/signatures/Composite LSC Z-Score - violin.pdf"), width = 5, height = 4)
+```
+
+```{r threshold impact}
+dir.create(paste0(dir, "/thresholding"))
+
+# Distribution of Ebinger.LRC score
+ dPlot <- as.data.frame(norm.dataset.combined.sct$Composite.LSC.Zscore) %>%
+   ggplot(aes(x = norm.dataset.combined.sct$Composite.LSC.Zscore, group = norm.dataset.combined.sct$oncoT, fill = norm.dataset.combined.sct$oncoT)) +
+   geom_histogram(alpha = 0.6) +
+   labs(title = "Distribution of Composite LSC Z-Score",
+        x = "Z-score",
+        y = "Density") +
+   #facet_wrap(~norm.dataset.combined.sct$condition) +
+   scale_x_continuous(breaks=seq(round(min(norm.dataset.combined.sct$Composite.LSC.Zscore-1), digits = 0),
+                                 round(max(norm.dataset.combined.sct$Composite.LSC.Zscore)+1, digits = 0), 1)) +
+   scale_fill_manual(values =onco_colors) +
+   theme_bw()
+ 
+ ggsave(dPlot, filename = paste0(dir, "/thresholding/Distribution of Composite LSC Z-Score.pdf"), width = 10, height = 5)
+
+
+thresholding <- seq(0.5, 3.5, by = 0.25)
+onco_levels  <- c("DNMT3A", "HOXA9_cis", "HOXB13", "MLLT10r", 
+                  "NUP214", "TLX1", "TLX3", "TAL_like", "None of the above")
+
+# Total cells per oncotype (denominator — computed once outside loop)
+total_per_onco <- table(factor(norm.dataset.combined.sct$oncoT, levels = onco_levels))
+
+res <- map_dfr(thresholding, function(th) {
+  
+  cells_above <- norm.dataset.combined.sct$oncoT[
+    norm.dataset.combined.sct$Composite.LSC.Zscore >= th
+  ]
+  tbl <- table(factor(cells_above, levels = onco_levels))
+  
+  # Percent LIC per oncotype at this threshold
+  pct <- 100 * tbl / total_per_onco
+  
+  c(th = th, as.list(pct))
+})
+
+# --- thPlot: % LIC per oncotype across thresholds ---
+thPlot <- res %>%
+  pivot_longer(-th, names_to = "oncoT", values_to = "Percent.LIC") %>%
+  mutate(oncoT = factor(oncoT, levels = onco_levels)) %>%
+  ggplot(aes(x = th, y = Percent.LIC, color = oncoT)) +
+  geom_point() +
+  geom_smooth(se = FALSE) +
+  labs(title = "Percentage of LIC by Oncotype (Composite LIC score)",
+       y     = "% LIC",
+       x     = "Signature Threshold",
+       color = "Oncotype") +
+  scale_color_manual(values = onco_colors) +   # reuse your existing named palette
+  theme_bw()
+
+library(gghighlight)
+
+df_tlx <- res %>%
+  pivot_longer(-th, names_to = "oncoT", values_to = "Percent.LIC") %>%
+  mutate(oncoT = factor(oncoT, levels = onco_levels))
+
+thPlot_TLX <- df_tlx |>
+  ggplot(aes(x = th, y = Percent.LIC, color = oncoT, group = oncoT)) +
+  geom_point() +
+  geom_smooth(se = FALSE) +
+  gghighlight(
+    oncoT %in% c("TLX1", "TLX3"),
+    unhighlighted_params  = list(alpha = 0.2),
+    use_direct_label      = FALSE,   # disables label annotations
+    keep_scales           = TRUE     # preserves full colour scale in legend
+  ) +
+  labs(title = "LIC frequency — TLX1 vs TLX3 emphasis",
+       y     = "% LIC",
+       x     = "Signature Threshold",
+       color = "Oncotype") +
+  scale_color_manual(values = onco_colors) +
+  theme_bw()
+
+ggsave(thPlot,
+       filename = paste0(dir, "/thresholding/Threshold impact on LIC.pdf"),
+       width = 5, height = 4)
+
+ggsave(thPlot_TLX,
+       filename = paste0(dir, "/thresholding/Threshold impact on LIC - TLX emphasis.pdf"),
+       width = 5, height = 4)
+
+write.csv(res, file = paste0(dir, "/thresholding/LIC counting and threshold.csv"),
+          row.names = FALSE)
+```
+
+```{r lsc thresholding}
+th <- 1
+#onco_levels <- c("DNMT3A", "HOXA9_cis", "HOXB13", "MLLT10r", "NUP214", "TLX1", "TLX3", "TAL_like", "None of the above")
+
+# --- counts ---
+total_per_onco <- table(factor(norm.dataset.combined.sct$oncoT, levels = onco_levels))
+
+norm.dataset.combined.sct_LSC <- subset(norm.dataset.combined.sct, Composite.LSC.Zscore >= th)
+lic_per_onco <- table(factor(norm.dataset.combined.sct_LSC$oncoT, levels = onco_levels))
+
+tableLSC <- data.frame(
+  oncoT       = onco_levels,
+  n.LIC       = as.numeric(lic_per_onco),
+  n.cells     = as.numeric(total_per_onco),
+  Percent.LIC = 100 * as.numeric(lic_per_onco) / as.numeric(total_per_onco)
+) %>% mutate(oncoT = factor(oncoT, levels = onco_levels))
+
+write.csv(tableLSC, file = paste0(dir, "/LIC counting -th=", th, ".csv"), row.names = FALSE)
+
+# --- plot ---
+freqLSC <- tableLSC %>%
+  ggplot(aes(x = oncoT, y = Percent.LIC, fill = oncoT)) +
+  geom_bar(stat = "identity") +
+  labs(title    = paste0("% LIC per Oncotype (Composite LIC score ≥ ", th, ")"),
+       y        = "% LIC",
+       x        = "Oncotype") +
+  scale_fill_manual(values = onco_colors) +
+  theme_bw() +
+  theme(axis.text.x  = element_text(angle = 45, hjust = 1, color = onco_colors),
+        legend.position = "none")
+
+ggsave(freqLSC,
+       filename = paste0(dir, "/signatures/Frequency of LIC -th=", th, ".pdf"),
+       width = 6, height = 4)
+```
+
+```{r create LSC ident}
+LIC <- WhichCells(norm.dataset.combined.sct, expression =  Composite.LSC.Zscore >= th)
+nonLIC <- WhichCells(norm.dataset.combined.sct, expression =  Composite.LSC.Zscore < th)
+
+Idents(object = norm.dataset.combined.sct, cells = LIC, drop = F) <- "LIC"
+Idents(object = norm.dataset.combined.sct, cells = nonLIC, drop = F) <- "Non-LIC"
+norm.dataset.combined.sct[["LIC"]] <- Idents(object = norm.dataset.combined.sct)
+
+norm.dataset.combined.sct@active.ident <- norm.dataset.combined.sct$harmony_clusters
+```
+
+```{r}
+# LIC per patient/condition
+table.lic.patients <- as.data.frame(table(norm.dataset.combined.sct$LIC, norm.dataset.combined.sct$oncoT))
+colnames(table.lic.patients) <- c("cell", "oncoT", "count")
+table.lic.patients$cell <- factor(table.lic.patients$cell, levels = c("LIC", "Non-LIC"))
+
+freqPerPatientPlot <- table.lic.patients %>%
+  ggplot(aes(x = oncoT, y = count, fill = cell))+
+  geom_bar(stat = "identity")+
+  facet_grid(table.lic.patients$oncoT~.)+
+  labs(fill = "Cells", 
+       y = "Count",
+       title = "LIC per condition")+
+  scale_fill_manual(values = rev(art.brewer("Albers2", n = 2)))+
+  theme_bw()+
+ theme(axis.text.x = element_text(angle = 90,
+                                  size = 8,
+                                  vjust=0.5,
+                                  hjust = 1))
+  
+ggsave(plot = freqPerPatientPlot, filename = paste0(dir, "/LSC per condition.pdf"), width = 5, height = 15)
+  
+write.csv(table.lsc.patients, file = paste0("results/", run, "/LSC per condition.csv")) 
+```
+
+# Signatures in LSC per oncotype
+
+```{r quiescence and cycling signatures}
+path1 <- paste0(dir, "/signatures/LSC per oncotype")
+dir.create(path = path1, recursive = T)
+nbin = 15
+
+myGeneSignatures <- read.csv2(file= "data/LIC and cell cycle genesets.csv", header = TRUE)
+
+#Defining signatures
+# Upregulated genes in quiescent cells
+geneSignature <- list(myGeneSignatures$GRAHAM_NORMAL_QUIESCENT_VS_NORMAL_DIVIDING_UP)
+geneSignature <- lapply(geneSignature, setdiff, "")
+
+norm.dataset.combined.sct_LSC <- AddModuleScore(object = norm.dataset.combined.sct_LSC, 
+                                                features = geneSignature, 
+                                                name = "Quiescent.Up",
+                                                search = F, nbin = nbin)
+
+norm.dataset.combined.sct_LSC$Quiescent.Up1 <- (norm.dataset.combined.sct_LSC$Quiescent.Up1 - mean(norm.dataset.combined.sct_LSC$Quiescent.Up1)) / sd(norm.dataset.combined.sct_LSC$Quiescent.Up1)
+
+# Downregulated genes in quiescent cells
+geneSignature <- list(myGeneSignatures$GRAHAM_NORMAL_QUIESCENT_VS_NORMAL_DIVIDING_DN)
+geneSignature <- lapply(geneSignature, setdiff, "")
+
+norm.dataset.combined.sct_LSC <- AddModuleScore(object = norm.dataset.combined.sct_LSC, 
+                                                features = geneSignature, 
+                                                name = "Quiescent.Down",
+                                                search = F, nbin = nbin)
+
+norm.dataset.combined.sct_LSC$Quiescent.Down1 <- (norm.dataset.combined.sct_LSC$Quiescent.Down1 - mean(norm.dataset.combined.sct_LSC$Quiescent.Down1)) / sd(norm.dataset.combined.sct_LSC$Quiescent.Down1)
+
+# Cell Cycle genes
+geneSignature <- list(myGeneSignatures$WHITFIELD_CELL_CYCLE_LITERATURE)
+geneSignature <- lapply(geneSignature, setdiff, "")
+
+norm.dataset.combined.sct_LSC <- AddModuleScore(object = norm.dataset.combined.sct_LSC, 
+                                                features = geneSignature, 
+                                                name = "Cell.Cycle",
+                                                search = F, nbin = nbin)
+
+norm.dataset.combined.sct_LSC$Cell.Cycle1 <- (norm.dataset.combined.sct_LSC$Cell.Cycle1 - mean(norm.dataset.combined.sct_LSC$Cell.Cycle1)) / sd(norm.dataset.combined.sct_LSC$Cell.Cycle1)
+
+# Myc Signature
+geneSignature <- list(myGeneSignatures$HALLMARK_MYC_TARGETS)
+geneSignature <- lapply(geneSignature, setdiff, "")
+
+norm.dataset.combined.sct_LSC <- AddModuleScore(object = norm.dataset.combined.sct_LSC, 
+                                                features = geneSignature, 
+                                                name = "MYC.Signature",
+                                                search = F, nbin = nbin)
+
+norm.dataset.combined.sct_LSC$MYC.Signature1 <- (norm.dataset.combined.sct_LSC$MYC.Signature1 - mean(norm.dataset.combined.sct_LSC$MYC.Signature1)) / sd(norm.dataset.combined.sct_LSC$MYC.Signature1)
+
+# Notch1 Signature
+geneSignature <- list(myGeneSignatures$HALLMARK_NOTCH_SIGNALING)
+geneSignature <- lapply(geneSignature, setdiff, "")
+
+norm.dataset.combined.sct_LSC <- AddModuleScore(object = norm.dataset.combined.sct_LSC, 
+                                                features = geneSignature, 
+                                                name = "NOTCH1.Signature",
+                                                search = F, nbin = nbin)
+
+norm.dataset.combined.sct_LSC$NOTCH1.Signature1 <- (norm.dataset.combined.sct_LSC$NOTCH1.Signature1 - mean(norm.dataset.combined.sct_LSC$NOTCH1.Signature1)) / sd(norm.dataset.combined.sct_LSC$NOTCH1.Signature1)
+
+
+# Seurat Cell Cycle Calling
+s.genes <- cc.genes$s.genes
+g2m.genes <- cc.genes$g2m.genes
+norm.dataset.combined.sct_LSC <- CellCycleScoring(norm.dataset.combined.sct_LSC, s.features = s.genes, g2m.features = g2m.genes, set.ident = F, nbin = nbin)
+norm.dataset.combined.sct_LSC$S.Score <- (norm.dataset.combined.sct_LSC$S.Score - mean(norm.dataset.combined.sct_LSC$S.Score)) / sd(norm.dataset.combined.sct_LSC$S.Score)
+norm.dataset.combined.sct_LSC$G2M.Score <- (norm.dataset.combined.sct_LSC$G2M.Score - mean(norm.dataset.combined.sct_LSC$G2M.Score)) / sd(norm.dataset.combined.sct_LSC$G2M.Score)
+
+
+# --- combined proliferation score (already Z-scored individually) ---
+norm.dataset.combined.sct_LSC$Prolif.Score <- (
+  norm.dataset.combined.sct_LSC$S.Score + 
+  norm.dataset.combined.sct_LSC$G2M.Score
+) / 2
+
+# HSC Signature
+geneSignature <- list(myGeneSignatures$EPPERT_HSC_R)
+geneSignature <- lapply(geneSignature, setdiff, "")
+
+norm.dataset.combined.sct_LSC <- AddModuleScore(object = norm.dataset.combined.sct_LSC, 
+                                                features = geneSignature, 
+                                                name = "HSC",
+                                                search = F, nbin = nbin)
+
+norm.dataset.combined.sct_LSC$HSC1 <- (norm.dataset.combined.sct_LSC$HSC1 - mean(norm.dataset.combined.sct_LSC$HSC1)) / sd(norm.dataset.combined.sct_LSC$HSC1)
+
+
+# LSC Signature
+geneSignature <- list(myGeneSignatures$EPPERT_LSC_R)
+geneSignature <- lapply(geneSignature, setdiff, "")
+
+norm.dataset.combined.sct_LSC <- AddModuleScore(object = norm.dataset.combined.sct_LSC,
+                                                features = geneSignature, 
+                                                name = "LSC",
+                                                search = F, nbin = nbin)
+
+norm.dataset.combined.sct_LSC$LSC1 <- (norm.dataset.combined.sct_LSC$LSC1 - mean(norm.dataset.combined.sct_LSC$LSC1)) / sd(norm.dataset.combined.sct_LSC$LSC1)
+
+
+#Violin Plots
+vlnPlotQup <- VlnPlot(object = norm.dataset.combined.sct_LSC, 
+            features = "Quiescent.Up1", 
+            cols = onco_colors,
+            pt.size = 0, alpha = 0.5,
+            group.by = "oncoT") + 
+                  labs(title = "Quiescence score") + theme_bw() +
+                  theme(axis.text.x = element_text(colour = onco_colors,
+                  angle = 45, hjust = 1))
+
+
+vlnPlotCc <- VlnPlot(object = norm.dataset.combined.sct_LSC, 
+            features = "Cell.Cycle1", 
+            cols = onco_colors,
+            pt.size = 0, alpha = 0.5,
+            group.by = "oncoT") + 
+                  labs(title = "Cell cycle score")  + theme_bw() +
+                  theme(axis.text.x = element_text(colour = onco_colors,
+                  angle = 45, hjust = 1))
+
+vlnPlotS <- VlnPlot(object = norm.dataset.combined.sct_LSC, 
+            features =  "S.Score", 
+            cols = onco_colors,
+            pt.size = 0, alpha = 0.5,
+            group.by = "oncoT") + 
+                  labs(title = "S phase score")  + theme_bw() +
+                  theme(axis.text.x = element_text(colour = onco_colors,
+                  angle = 45, hjust = 1))
+  
+vlnPlotG2M <- VlnPlot(object = norm.dataset.combined.sct_LSC, 
+            features = "G2M.Score", 
+            cols = onco_colors,
+            pt.size = 0, alpha = 0.5,
+            group.by = "oncoT") + 
+                  labs(title = "G2-M phase score")  + theme_bw() +
+                  theme(axis.text.x = element_text(colour = onco_colors,
+                  angle = 45, hjust = 1))
+
+vlnPlotNotch1 <- VlnPlot(object = norm.dataset.combined.sct_LSC, 
+            features = "NOTCH1.Signature1", 
+            cols = onco_colors,
+            pt.size = 0, alpha = 0.5,
+            group.by = "oncoT") + 
+                  labs(title = "NOTCH1 score")  + theme_bw() +
+                  theme(axis.text.x = element_text(colour = onco_colors,
+                  angle = 45, hjust = 1))
+
+vlnPlotMyc <- VlnPlot(object = norm.dataset.combined.sct_LSC, 
+            features = "MYC.Signature1", 
+            cols = onco_colors,
+            pt.size = 0, alpha = 0.5,
+            group.by = "oncoT") + 
+                  labs(title = "MYC score")  + theme_bw() +
+                  theme(axis.text.x = element_text(colour = onco_colors,
+                  angle = 45, hjust = 1))
+
+vlnPlotProlif <- VlnPlot(object = norm.dataset.combined.sct_LSC, 
+            features = "Prolif.Score", 
+            cols = onco_colors,
+            pt.size = 0, alpha = 0.5,
+            group.by = "oncoT") + 
+                  labs(title = "Proliferation score")  + theme_bw() +
+                  theme(axis.text.x = element_text(colour = onco_colors,
+                  angle = 45, hjust = 1))                
+      
+
+ggsave(plot = vlnPlotQup, filename = paste0(path1, "/Quiescence - violin plot.pdf"), width = 6, height = 4)
+ggsave(plot = vlnPlotCc, filename = paste0(path1, "/Cell Cycle - violin plot.pdf"), width = 6, height = 4)
+ggsave(plot = vlnPlotS, filename = paste0(path1, "/S.Score - violin plot.pdf"), width = 6, height = 4)
+ggsave(plot = vlnPlotG2M, filename = paste0(path1, "/G2M.Score - violin plot.pdf"),width = 6, height = 4)
+ggsave(plot = vlnPlotNotch1, filename = paste0(path1, "/NOTCH1.Score - violin plot.pdf"), width = 6, height = 4)
+ggsave(plot = vlnPlotMyc, filename = paste0(path1, "/MYC1.Score - violin plot.pdf"), width = 6, height = 4)
+ggsave(plot = vlnPlotProlif, filename = paste0(path1, "/Proliferation - violin plot.pdf"), width = 6, height = 4)
+```
+
+```{r}
+# --- extract metadata ---
+df_cor <- norm.dataset.combined.sct_LSC@meta.data %>%
+  select(oncoT, MYC.Signature1, NOTCH1.Signature1, Prolif.Score) %>%
+  filter(!is.na(oncoT)) %>%
+  mutate(oncoT = factor(oncoT, levels = onco_levels))
+
+# --- compute per-oncoT correlation + CI ---
+cor_per_onco <- df_cor %>%
+  group_by(oncoT) %>%
+  summarise(
+    r      = cor(MYC.Signature1, Prolif.Score, method = "pearson"),
+    test   = list(cor.test(MYC.Signature1, Prolif.Score)),
+    ci_low = test[[1]]$conf.int[1],
+    ci_hi  = test[[1]]$conf.int[2],
+    p.val  = test[[1]]$p.value,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    oncoT  = factor(oncoT, levels = onco_levels),
+    signif = case_when(
+      p.val < 0.001 ~ "***",
+      p.val < 0.01  ~ "**",
+      p.val < 0.05  ~ "*",
+      TRUE          ~ "ns"
+    )
+  )
+
+# --- plot ---
+corPlot <- cor_per_onco %>%
+  ggplot(aes(x = oncoT, y = r, color = oncoT)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_errorbar(aes(ymin = ci_low, ymax = ci_hi), width = 0.2, linewidth = 0.6) +
+  geom_point(size = 4) +
+  geom_text(aes(label = signif, y = ci_hi + 0.05), size = 4, color = "black") +
+  scale_color_manual(values = onco_colors) +
+  scale_y_continuous(limits = c(-1, 1)) +
+  labs(title    = "MYC vs Proliferation correlation per Oncotype (LIC)",
+       subtitle = "Pearson r ± 95% CI  |  * p<0.05  ** p<0.01  *** p<0.001",
+       y        = "Pearson r",
+       x        = "Oncotype") +
+  theme_bw() +
+  theme(axis.text.x   = element_text(angle = 45, hjust = 1),
+        legend.position = "none")
+
+ggsave(corPlot,
+       filename = paste0(dir, "/signatures/MYC-Prolif correlation per oncoT.pdf"),
+       width = 7, height = 5)
+
+
+library(ggh4x)
+
+strip <- strip_themed(
+  background_x = lapply(onco_colors[onco_levels], element_rect, color = NA),
+  text_x       = lapply(rep("white", length(onco_levels)), element_text, color = "white")
+)
+
+scatterPlot_MYC_Prolif <- df_cor %>%
+  ggplot(aes(x = MYC.Signature1, y = Prolif.Score, color = oncoT)) +
+  geom_point(size = 0.3, alpha = 0.3) +
+  geom_smooth(method = "lm", se = TRUE, linewidth = 0.8, show.legend = FALSE) +
+  facet_wrap2(~ oncoT, ncol = 3, strip = strip) +   # facet_wrap2 from ggh4x
+  scale_color_manual(values = onco_colors) +
+  labs(title = "MYC vs Proliferation per Oncotype in LIC",
+       x     = "MYC Score",
+       y     = "Proliferation Score") +
+  theme_bw() +
+  theme(legend.position = "none",
+        panel.grid = element_blank())
+
+scatterPlot_MYC_NOTCH1 <- df_cor %>%
+  ggplot(aes(x = MYC.Signature1, y = NOTCH1.Signature1, color = oncoT)) +
+  geom_point(size = 0.3, alpha = 0.3) +
+  geom_smooth(method = "lm", se = TRUE, linewidth = 0.8, show.legend = FALSE) +
+  facet_wrap2(~ oncoT, ncol = 3, strip = strip) +   # facet_wrap2 from ggh4x
+  scale_color_manual(values = onco_colors) +
+  labs(title = "MYC vs NOTCH1 scores per oncotype in LIC",
+       x     = "MYC Score",
+       y     = "NOTCH1 Score") +
+  theme_bw() +
+  theme(legend.position = "none",
+        panel.grid = element_blank())
+
+ggsave(scatterPlot_MYC_Prolif,
+       filename = paste0(dir, "/signatures/MYC-Prolif scatter per oncoT.pdf"), 
+       device   = cairo_pdf,
+       width = 6, height = 6)
+
+ggsave(scatterPlot_MYC_NOTCH1,
+       filename = paste0(dir, "/signatures/MYC-NOTCH1 scatter per oncoT.pdf"), 
+       device   = cairo_pdf,
+       width = 6, height = 6)
+```
+
+
+# Quiescent over proliferative LIC
+
+```{r}
+norm.dataset.combined.sct_LSC$LIC.state <- case_when(
+  norm.dataset.combined.sct_LSC$Prolif.Score  >  0.5 & 
+  norm.dataset.combined.sct_LSC$Quiescent.Up1   <= 0.5 ~ "Proliferative",
+  
+  norm.dataset.combined.sct_LSC$Quiescent.Up1   >  0.5 & 
+  norm.dataset.combined.sct_LSC$Prolif.Score  <= 0.5 ~ "Quiescent",
+  
+  TRUE ~ "Intermediate"
+)
+
+df_state <- norm.dataset.combined.sct_LSC@meta.data %>%
+  select(oncoT, LIC.state) %>%
+  filter(!is.na(oncoT)) %>%
+  mutate(oncoT = factor(oncoT, levels = onco_levels)) %>%
+  count(oncoT, LIC.state) %>%
+  group_by(oncoT) %>%
+  mutate(Percent = 100 * n / sum(n)) %>%
+  ungroup()
+
+statePlot <- df_state %>%
+  ggplot(aes(x = oncoT, y = Percent, fill = LIC.state)) +
+  geom_bar(stat = "identity", position = "stack") +
+  scale_fill_manual(values = c(
+    "Proliferative" = "#C0392B",    # red
+    "Intermediate"  = "#aedead",    # pale
+    "Quiescent"     = "#2E86C1"     # blue
+  )) +
+  labs(title = "LIC state per Oncotype",
+       y     = "% LIC",
+       x     = "Oncotype",
+       fill  = "LIC state",
+       caption = "P/I/Q definition: \nP = Proliferation > 0.5 and Quiescence < 0.5 \nQ = Proliferation < 0.5 and Quiescence > 0.5 \nI = Else") +
+  theme_bw() +
+  theme(axis.text.x    = element_text(angle = 45, hjust = 1, colour = onco_colors),
+        panel.grid     = element_blank())
+
+ggsave(statePlot,
+       filename = paste0(dir, "/signatures/LIC state per oncoT.pdf"),
+       device   = cairo_pdf,
+       width    = 6, height = 5)
+```
+
+
+
+
+## Differential Expression Analysis
+
+```{r LSC markers and volcano}
+DefaultAssay(norm.dataset.combined.sct_LSC) <- "RNA"
+
+# check if RNA is already normalized (data layer differs from counts layer)
+if (!"data" %in% Layers(norm.dataset.combined.sct_LSC[["RNA"]])) {
+  message("Normalizing RNA assay...")
+  norm.dataset.combined.sct_LSC <- NormalizeData(norm.dataset.combined.sct_LSC)
+} else {
+  message("RNA assay already normalized, skipping.")
+}
+
+# --- set oncoT as active identity ---
+Idents(norm.dataset.combined.sct_LSC) <- "oncoT"
+
+# --- 1. FindAllMarkers across all oncoT ---
+lic.markers.all <- FindAllMarkers(norm.dataset.combined.sct_LSC,
+                                  assay          = "RNA",
+                                  test.use       = "wilcox",
+                                  min.pct        = 0.25,
+                                  logfc.threshold = 0.25,
+                                  verbose        = TRUE)
+
+write.csv(lic.markers.all, 
+          file = paste0(dir, "/DEG/LIC markers all oncoT.csv"),
+          row.names = FALSE)
+
+# --- 2. FindMarkers TLX3 vs TLX1 (focused comparison) ---
+lic.markers.TLX3vTLX1 <- FindMarkers(norm.dataset.combined.sct_LSC,
+                                      assay          = "RNA",
+                                      ident.1        = "TLX3",
+                                      ident.2        = "TLX1",
+                                      test.use       = "wilcox",
+                                      min.pct        = 0.25,
+                                      logfc.threshold = 0.25,
+                                      verbose        = TRUE)
+
+lic.markers.TLX3vTLX1$gene   <- rownames(lic.markers.TLX3vTLX1)
+lic.markers.TLX3vTLX1$oncoT  <- "TLX3"
+
+write.csv(lic.markers.TLX3vTLX1,
+          file = paste0(dir, "/DEG/LIC markers TLX3 vs TLX1.csv"),
+          row.names = FALSE)
+
+# --- 3. Volcano helper function (reusable for both) ---
+plot_volcano <- function(df, title) {
+  
+  df <- df %>%
+    mutate(
+      avg_expr = (pct.1 + pct.2) / 2,
+      label    = case_when(
+        p_val_adj < 0.05 & avg_log2FC >  1 ~ "Up",
+        p_val_adj < 0.05 & avg_log2FC < -1 ~ "Down",
+        TRUE                                ~ "ns"
+      )
+    )
+  
+  df %>%
+    ggplot(aes(x = avg_log2FC, y = -log10(p_val_adj), color = avg_expr)) +
+    scale_color_gradientn(colours = brewer.pal(7, "Blues")) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey70") +
+    geom_vline(xintercept = c(-1, 1),     linetype = "dashed", color = "grey70") +
+    geom_point(size = 1.5, alpha = 0.7) +
+    geom_text_repel(
+      data     = filter(df, p_val_adj < 0.05, abs(avg_log2FC) > 1),
+      aes(label = gene),
+      size     = 3.5,
+      color    = "black",
+      fontface = "italic",
+      max.overlaps    = 20,
+      box.padding     = 0.35,
+      point.padding   = 0.35,
+      min.segment.length = 0.2
+    ) +
+    xlim(c(-3, 3)) +
+    labs(title  = title,
+         x      = "log2 fold change",
+         y      = "-log10(padj)",
+         color  = "Avg\nexpr") +
+    theme_bw() +
+    theme(axis.text  = element_text(size = 11, color = "black"),
+          panel.grid = element_blank())
+}
+
+# --- 4. Plot both volcanos ---
+v1 <- plot_volcano(
+  filter(lic.markers.all, cluster == "TLX3") %>% rename(gene = gene),
+  title = "TLX3 LIC vs all other oncoT LIC"
+)
+
+v2 <- plot_volcano(
+  lic.markers.TLX3vTLX1,
+  title = "TLX3 vs TLX1 LIC"
+)
+
+ggsave(v1, filename = paste0(dir, "/DEG/Volcano TLX3 LIC vs all LIC.pdf"),      device = cairo_pdf, width = 10, height = 7)
+ggsave(v2, filename = paste0(dir, "/DEG/Volcano TLX3 LIC vs TLX1 LIC.pdf"),     device = cairo_pdf, width = 10, height = 7)
+```
+
+
+# ORA and gene set exploration
+
+```{r quiescence and cycling signatures}
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(enrichplot)
+library(dplyr)
+
+# ── helper: symbol → entrez ──────────────────────────────────────────────────
+to_entrez <- function(genes) {
+  bitr(genes, 
+       fromType = "SYMBOL", 
+       toType   = "ENTREZID", 
+       OrgDb    = org.Hs.eg.db)
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 1. ORA — on significant markers only
+# ══════════════════════════════════════════════════════════════════════════════
+
+run_ORA <- function(marker_df, label, p_cutoff = 0.05, lfc_cutoff = 0.25) {
+  
+  sig_genes <- marker_df %>%
+    filter(p_val_adj < p_cutoff, avg_log2FC > lfc_cutoff) %>%
+    pull(gene)
+  
+  entrez <- to_entrez(sig_genes)
+  
+  # GO
+  go <- enrichGO(gene          = entrez$ENTREZID,
+                 OrgDb         = org.Hs.eg.db,
+                 ont           = "BP",
+                 pAdjustMethod = "BH",
+                 pvalueCutoff  = 0.05,
+                 qvalueCutoff  = 0.2,
+                 readable      = TRUE)
+  
+  # KEGG
+  kegg <- enrichKEGG(gene         = entrez$ENTREZID,
+                     organism     = "hsa",
+                     pAdjustMethod = "BH",
+                     pvalueCutoff  = 0.05)
+  
+  # plots
+  p1 <- dotplot(go,   showCategory = 20, title = paste(label, "— GO BP ORA"))
+  p2 <- dotplot(kegg, showCategory = 20, title = paste(label, "— KEGG ORA"))
+  
+  ggsave(p1, filename = paste0(dir, "/DEG/ORA_GO_",   label, ".pdf"), device = cairo_pdf, width = 8, height = 10)
+  ggsave(p2, filename = paste0(dir, "/DEG/ORA_KEGG_", label, ".pdf"), device = cairo_pdf, width = 8, height = 10)
+  
+  list(go = go, kegg = kegg)
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 2. GSEA — on full ranked list (preferred for scRNA-seq)
+# ══════════════════════════════════════════════════════════════════════════════
+
+run_GSEA <- function(marker_df, label) {
+  
+  # rank by sign(LFC) * -log10(pval) — captures both direction and significance
+  ranked <- marker_df %>%
+    mutate(rank = sign(avg_log2FC) * -log10(p_val_adj + 1e-300)) %>%
+    arrange(desc(rank))
+  
+  entrez    <- to_entrez(ranked$gene)
+  ranked_ez <- ranked %>%
+    inner_join(entrez, by = c("gene" = "SYMBOL")) %>%
+    arrange(desc(rank))
+  
+  gene_list <- setNames(ranked_ez$rank, ranked_ez$ENTREZID)
+  
+  # GO GSEA
+  gsea_go <- gseGO(geneList     = gene_list,
+                   OrgDb        = org.Hs.eg.db,
+                   ont          = "BP",
+                   minGSSize    = 15,
+                   maxGSSize    = 500,
+                   pvalueCutoff = 0.05,
+                   verbose      = FALSE)
+  
+  # KEGG GSEA  
+  gsea_kegg <- gseKEGG(geneList     = gene_list,
+                        organism     = "hsa",
+                        minGSSize    = 15,
+                        pvalueCutoff = 0.05,
+                        verbose      = FALSE)
+  
+  # plots
+  p1 <- dotplot(gsea_go,   showCategory = 20, split = ".sign", title = paste(label, "— GO GSEA")) + 
+        facet_grid(. ~ .sign)
+  p2 <- dotplot(gsea_kegg, showCategory = 20, split = ".sign", title = paste(label, "— KEGG GSEA")) + 
+        facet_grid(. ~ .sign)
+  
+  ggsave(p1, filename = paste0(dir, "/DEG/GSEA_GO_",   label, ".pdf"), device = cairo_pdf, width = 10, height = 10)
+  ggsave(p2, filename = paste0(dir, "/DEG/GSEA_KEGG_", label, ".pdf"), device = cairo_pdf, width = 10, height = 10)
+  
+  list(go = gsea_go, kegg = gsea_kegg)
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 3. Run on both marker lists
+# ══════════════════════════════════════════════════════════════════════════════
+
+# TLX3 vs all
+tlx3_all <- filter(lic.markers.all, cluster == "TLX3")
+ora_tlx3_all  <- run_ORA(tlx3_all, label = "TLX3_vs_all")
+gsea_tlx3_all <- run_GSEA(tlx3_all, label = "TLX3_vs_all")
+
+# TLX3 vs TLX1
+ora_tlx3_tlx1  <- run_ORA(lic.markers.TLX3vTLX1,  label = "TLX3_vs_TLX1")
+gsea_tlx3_tlx1 <- run_GSEA(lic.markers.TLX3vTLX1, label = "TLX3_vs_TLX1")
+```
+
+# Bulk trait or LIC trait ?
+Exploration of signature in non-LIC traits
+
+```{r LSC markers and volcano}
+norm.dataset.combined.sct_nonLSC  <- subset(norm.dataset.combined.sct, Composite.LSC.Zscore < 0.75) #ideal threshold?
+
+DefaultAssay(norm.dataset.combined.sct_nonLSC) <- "RNA"
+
+# check if RNA is already normalized (data layer differs from counts layer)
+if (!"data" %in% Layers(norm.dataset.combined.sct_nonLSC [["RNA"]])) {
+  message("Normalizing RNA assay...")
+  norm.dataset.combined.sct_nonLSC <- NormalizeData(norm.dataset.combined.sct_nonLSC)
+} else {
+  message("RNA assay already normalized, skipping.")
+}
+
+# --- set oncoT as active identity ---
+Idents(norm.dataset.combined.sct_nonLSC) <- "oncoT"
+
+# --- 1. FindAllMarkers across all oncoT ---
+markers.all <- FindAllMarkers(norm.dataset.combined.sct_nonLSC,
+                                  assay          = "RNA",
+                                  test.use       = "wilcox",
+                                  min.pct        = 0.25,
+                                  logfc.threshold = 0.25,
+                                  verbose        = TRUE)
+
+write.csv(markers.all, 
+          file = paste0(dir, "/DEG/Non-LIC markers all oncoT.csv"),
+          row.names = FALSE)
+
+# --- 2. FindMarkers TLX3 vs TLX1 (focused comparison) ---
+markers.TLX3vTLX1 <- FindMarkers(norm.dataset.combined.sct_nonLSC,
+                                      assay          = "RNA",
+                                      ident.1        = "TLX3",
+                                      ident.2        = "TLX1",
+                                      test.use       = "wilcox",
+                                      min.pct        = 0.25,
+                                      logfc.threshold = 0.25,
+                                      verbose        = TRUE)
+
+markers.TLX3vTLX1$gene   <- rownames(markers.TLX3vTLX1)
+markers.TLX3vTLX1$oncoT  <- "TLX3"
+
+write.csv(markers.TLX3vTLX1,
+          file = paste0(dir, "/DEG/Non-LIC markers TLX3 vs TLX1.csv"),
+          row.names = FALSE)
+
+# --- 3. Volcano helper function (reusable for both) ---
+plot_volcano <- function(df, title) {
+  
+  df <- df %>%
+    mutate(
+      avg_expr = (pct.1 + pct.2) / 2,
+      label    = case_when(
+        p_val_adj < 0.05 & avg_log2FC >  1 ~ "Up",
+        p_val_adj < 0.05 & avg_log2FC < -1 ~ "Down",
+        TRUE                                ~ "ns"
+      )
+    )
+  
+  df %>%
+    ggplot(aes(x = avg_log2FC, y = -log10(p_val_adj), color = avg_expr)) +
+    scale_color_gradientn(colours = brewer.pal(7, "Blues")) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey70") +
+    geom_vline(xintercept = c(-1, 1),     linetype = "dashed", color = "grey70") +
+    geom_point(size = 1.5, alpha = 0.7) +
+    geom_text_repel(
+      data     = filter(df, p_val_adj < 0.05, abs(avg_log2FC) > 1),
+      aes(label = gene),
+      size     = 3.5,
+      color    = "black",
+      fontface = "italic",
+      max.overlaps    = 20,
+      box.padding     = 0.35,
+      point.padding   = 0.35,
+      min.segment.length = 0.2
+    ) +
+    xlim(c(-3, 3)) +
+    labs(title  = title,
+         x      = "log2 fold change",
+         y      = "-log10(padj)",
+         color  = "Avg\nexpr") +
+    theme_bw() +
+    theme(axis.text  = element_text(size = 11, color = "black"),
+          panel.grid = element_blank())
+}
+
+# --- 4. Plot both volcanos ---
+v1 <- plot_volcano(
+  filter(markers.all, cluster == "TLX3"),
+  title = "TLX3 Non-LIC vs all other oncoT"
+)
+
+v2 <- plot_volcano(
+  markers.TLX3vTLX1,
+  title = "TLX3 vs TLX1 Non-LIC"
+)
+
+ggsave(v1, filename = paste0(dir, "/DEG/Volcano TLX3 vs all - Non-LIC.pdf"),      device = cairo_pdf, width = 8, height = 7)
+ggsave(v2, filename = paste0(dir, "/DEG/Volcano TLX3 vs TLX1 - Non-LIC.pdf"),     device = cairo_pdf, width = 8, height = 7)
+
+
+# ORA / GSEA
+
+# TLX3 vs all
+tlx3_all <- filter(markers.all, cluster == "TLX3")
+ora_tlx3_all  <- run_ORA(tlx3_all, label = "TLX3_vs_all_nonLIC")
+gsea_tlx3_all <- run_GSEA(tlx3_all, label = "TLX3_vs_all_nonLIC")
+
+# TLX3 vs TLX1
+ora_tlx3_tlx1  <- run_ORA(markers.TLX3vTLX1,  label = "TLX3_vs_TLX1_nonLIC")
+gsea_tlx3_tlx1 <- run_GSEA(markers.TLX3vTLX1, label = "TLX3_vs_TLX1_nonLIC")
+
+```
+
+
+# Ribosomal signatures 
+
+```{r}
+# ── 1. Ribosome biogenesis (MYC-driven rRNA/ribosome assembly) ──────────────
+ribo_biogenesis <- list(myGeneSignatures$HALLMARK_MYC_TARGETS_V2)  # MYC V2 is ribo-enriched
+
+# ── 2. Translation / ribosomal protein genes (direct) ───────────────────────
+ribo_struct <- list(c(
+  # large subunit (RPL)
+  "RPL3","RPL4","RPL5","RPL6","RPL7","RPL8","RPL9","RPL10","RPL11","RPL12",
+  "RPL13","RPL14","RPL15","RPL17","RPL18","RPL19","RPL21","RPL22","RPL23",
+  "RPL24","RPL26","RPL27","RPL28","RPL29","RPL30","RPL31","RPL32","RPL34",
+  "RPL35","RPL36","RPL37","RPL38","RPL39","RPL40","RPL41",
+  # small subunit (RPS)
+  "RPS2","RPS3","RPS4X","RPS5","RPS6","RPS7","RPS8","RPS9","RPS10",
+  "RPS11","RPS12","RPS13","RPS14","RPS15","RPS16","RPS17","RPS18","RPS19",
+  "RPS20","RPS21","RPS23","RPS24","RPS25","RPS26","RPS27","RPS28","RPS29"
+))
+
+# ── 3. mTORC1 signaling (upstream of ribosome biogenesis) ───────────────────
+mtorc1 <- list(myGeneSignatures$HALLMARK_MTORC1_SIGNALING)
+
+# ── 4. Protein secretion / UPR (high translation burden) ────────────────────
+unfolded_pr <- list(myGeneSignatures$HALLMARK_UNFOLDED_PROTEIN_RESPONSE)
+
+# ── 5. Oxidative phosphorylation (metabolic correlate of high translation) ───
+oxphos <- list(myGeneSignatures$HALLMARK_OXIDATIVE_PHOSPHORYLATION)
+```
+
+```{r}
+# ── AddModuleScore for all ───────────────────────────────────────────────────
+signatures <- list(
+  Ribo.Struct    = ribo_struct,
+  Ribo.Biogen    = ribo_biogenesis,
+  mTORC1         = mtorc1,
+  UPR            = unfolded_pr,
+  OXPHOS         = oxphos
+)
+
+for (sig_name in names(signatures)) {
+  genes <- lapply(signatures[[sig_name]], base::setdiff, "")
+  norm.dataset.combined.sct_LSC <- AddModuleScore(
+    object   = norm.dataset.combined.sct_LSC,
+    features = genes,
+    name     = sig_name,
+    search   = FALSE,
+    nbin     = nbin
+  )
+  # z-score normalise
+  col <- paste0(sig_name, "1")
+  norm.dataset.combined.sct_LSC@meta.data[[col]] <- scale(
+    norm.dataset.combined.sct_LSC@meta.data[[col]]
+  )[,1]
+}
+```
+
+```{r}
+# ── Violin plot — all signatures per oncoT ───────────────────────────────────
+sig_cols <- paste0(names(signatures), "1")
+
+df_vln <- norm.dataset.combined.sct_LSC@meta.data %>%
+  dplyr::select(oncoT, all_of(sig_cols)) %>%
+  dplyr::filter(!is.na(oncoT)) %>%
+  mutate(oncoT = factor(oncoT, levels = onco_levels)) %>%
+  pivot_longer(all_of(sig_cols), 
+               names_to  = "Signature", 
+               values_to = "Score") %>%
+  mutate(Signature = recode(Signature,
+    "Ribo.Struct1"  = "Ribosomal proteins",
+    "Ribo.Biogen1"  = "MYC targets V2 (ribo)",
+    "mTORC1_1"      = "mTORC1 signaling",
+    "UPR1"          = "Unfolded protein response",
+    "OXPHOS1"       = "Oxidative phosphorylation"
+  ))
+
+vlnPlot_ribo <- df_vln %>%
+  ggplot(aes(x = oncoT, y = Score, fill = oncoT)) +
+  geom_violin(scale = "width", trim = TRUE) +
+  geom_boxplot(width = 0.1, fill = "white", outlier.size = 0.3, outlier.alpha = 0.3) +
+  facet_wrap(~ Signature, ncol = 1, scales = "free_y") +
+  scale_fill_manual(values = onco_colors) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  labs(title = "Ribosome & translation signatures in LIC per Oncotype",
+       y     = "Z-score",
+       x     = NULL) +
+  theme_bw() +
+  theme(axis.text.x    = element_text(angle = 45, hjust = 1),
+        legend.position = "none",
+        panel.grid      = element_blank(),
+        strip.text      = element_text(face = "bold"))
+
+ggsave(vlnPlot_ribo,
+       filename = paste0(dir, "/signatures/Ribo signatures per oncoT.pdf"),
+       device   = cairo_pdf,
+       width    = 9, height = 14)
+```
+
+```{r}
+# ── 1. helper: one VlnPlot with Wilcoxon TLX3 vs TLX1 ──────────────────────
+vln_with_stats <- function(feature, title) {
+  force(feature)  # force evaluation immediately
+  force(title)
+  
+  df <- norm.dataset.combined.sct_LSC@meta.data %>%
+    dplyr::select(oncoT, score = all_of(feature)) %>%
+    filter(!is.na(oncoT)) %>%
+    mutate(oncoT = factor(oncoT, levels = onco_levels))
+  
+  ggplot(df, aes(x = oncoT, y = score, fill = oncoT)) +
+    geom_violin(scale = "width", trim = TRUE) +
+    geom_boxplot(width = 0.1, fill = "white",
+                 outlier.size = 0.3, outlier.alpha = 0.3) +
+    stat_compare_means(
+      ref.group = "TLX3",
+      method      = "wilcox.test",
+      label       = "p.signif",
+      tip.length  = 0.01,
+      size        = 3
+    ) +
+    scale_fill_manual(values = onco_colors) +
+    scale_y_continuous(expand = expansion(mult = c(0.05, 0.15))) +  # <- 15% headroom on top
+    labs(title = title, x = NULL, y = "Z-score") +
+    theme_bw() +
+    theme(axis.text.x    = element_text(colour = onco_colors, angle = 45, hjust = 1),
+          legend.position = "none",
+          panel.grid      = element_blank())
+}
+
+# explicit calls — no imap, no name/value confusion
+vln_plots <- list(
+  vln_with_stats("Quiescent.Up1",     "Quiescence score"),
+#   vln_with_stats("Cell.Cycle1",       "Cell cycle score"),
+#   vln_with_stats("S.Score",           "S phase score"),
+#   vln_with_stats("G2M.Score",         "G2-M phase score"),
+  vln_with_stats("Prolif.Score",      "Proliferation score"),
+  vln_with_stats("MYC.Signature1",    "MYC score"),
+  vln_with_stats("NOTCH1.Signature1", "NOTCH1 score"),
+  vln_with_stats("Ribo.Struct1",      "Ribosomal proteins"),
+  vln_with_stats("Ribo.Biogen1",      "MYC targets V2 (ribo)"),
+  vln_with_stats("mTORC11",           "mTORC1 signaling"),
+  vln_with_stats("OXPHOS1",           "Oxidative phosphorylation")
+)
+
+vln_panel <- wrap_plots(vln_plots, ncol = 4) +
+  plot_annotation(
+    title    = "Signature scores in LIC per Oncotype",
+    subtitle = "TLX3 vs all others Wilcoxon test | ns p>0.05 | * p<0.05 | ** p<0.01 | *** p<0.001",
+    caption  = paste0("LIC defined by Composite LIC Z-score ≥ ", th, 
+                      " | Z-scored module scores | n = ", 
+                      ncol(norm.dataset.combined.sct_LSC), " cells"),
+    theme = theme(
+      plot.title    = element_text(size = 14, face = "bold"),
+      plot.subtitle = element_text(size = 10, color = "grey40"),
+      plot.caption  = element_text(size = 9,  color = "grey50", hjust = 0)
+    )
+  )
+
+ggsave(vln_panel,
+       filename = paste0(dir, "/signatures/All signatures VlnPlot TLX3vother LIC.pdf"),
+       device   = cairo_pdf,
+       width    = 14, height = 8)
+```
+
+```{r}
+vln_with_stats_TLX <- function(feature, title) {
+  
+  df <- local({
+    f <- feature
+    norm.dataset.combined.sct_LSC@meta.data %>%
+      dplyr::select(oncoT, score = all_of(f)) %>%
+      filter(oncoT %in% c("TLX1", "TLX3")) %>%
+      mutate(oncoT = factor(oncoT, levels = c("TLX1", "TLX3")))
+  })
+  
+  ggplot(df, aes(x = oncoT, y = score, fill = oncoT)) +
+    geom_violin(scale = "width", trim = TRUE) +
+    geom_boxplot(width = 0.1, fill = "white",
+                 outlier.size = 0.3, outlier.alpha = 0.3) +
+    stat_compare_means(
+      comparisons = list(c("TLX1", "TLX3")),
+      method      = "wilcox.test",
+      label       = "p.signif",
+      tip.length  = 0.01,
+      size        = 3.5
+    ) +
+    scale_fill_manual(values = onco_colors) +
+    scale_y_continuous(expand = expansion(mult = c(0.05, 0.15))) +  # <- 15% headroom on top
+    labs(title = title, x = NULL, y = "Z-score") +
+    theme_bw() +
+    theme(axis.text.x    = element_text(colour = onco_colors[c("TLX1", "TLX3")],
+                                        angle = 45, hjust = 1),
+          legend.position = "none",
+          panel.grid      = element_blank())
+}
+
+vln_plots_TLX <- list(
+  vln_with_stats_TLX("Quiescent.Up1",     "Quiescence score"),
+#   vln_with_stats_TLX("Cell.Cycle1",       "Cell cycle score"),
+#   vln_with_stats_TLX("S.Score",           "S phase score"),
+#   vln_with_stats_TLX("G2M.Score",         "G2-M phase score"),
+  vln_with_stats_TLX("Prolif.Score",      "Proliferation score"),
+  vln_with_stats_TLX("MYC.Signature1",    "MYC score"),
+  vln_with_stats_TLX("NOTCH1.Signature1", "NOTCH1 score"),
+  vln_with_stats_TLX("Ribo.Struct1",      "Ribosomal proteins"),
+  vln_with_stats_TLX("Ribo.Biogen1",      "MYC targets V2 (ribo)"),
+  vln_with_stats_TLX("mTORC11",           "mTORC1 signaling"),
+  vln_with_stats_TLX("OXPHOS1",           "Oxidative phosphorylation")
+)
+
+vln_panel_TLX <- wrap_plots(vln_plots_TLX, ncol = 4) +
+  plot_annotation(
+    title    = "Signature scores — TLX3 vs TLX1 LIC",
+    subtitle = "Wilcoxon test | ns p>0.05 | * p<0.05 | ** p<0.01 | *** p<0.001",
+    caption  = paste0("LIC defined by Composite LSI Z-score ≥ ", th,
+                      " | Z-scored module scores | n = ",
+                      sum(norm.dataset.combined.sct_LSC$oncoT %in% c("TLX1","TLX3")), " cells"),
+    theme = theme(
+      plot.title    = element_text(size = 14, face = "bold"),
+      plot.subtitle = element_text(size = 10, color = "grey40"),
+      plot.caption  = element_text(size = 9,  color = "grey50", hjust = 0)
+    )
+  )
+
+ggsave(vln_panel_TLX,
+       filename = paste0(dir, "/signatures/All signatures VlnPlot TLX3vTLX1 only LIC.pdf"),
+       device   = cairo_pdf,
+       width    = 11, height = 6)
+```
+
+
+```{r sandbox}
+saveRDS(norm.dataset.combined.sct, file = "LIC TLX3/rds/norm.dataset.combined.sct.rds")
+
+saveRDS(norm.dataset.combined.sct_LSC, file = "LIC TLX3/rds/norm.dataset.combined.sct_LSC.rds")
+
+saveRDS(norm.dataset.combined.sct_nonLSC, file = "LIC TLX3/rds/norm.dataset.combined.sct_nonLSC.rds")
+```
